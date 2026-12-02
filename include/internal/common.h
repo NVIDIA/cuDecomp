@@ -221,6 +221,7 @@ struct cudecompCommInfo {
     if (nvshmem_signals) {
       nvshmem_free(nvshmem_signals);
       nvshmem_signals = nullptr;
+      nvshmem_signal_set_value = nullptr;
     }
 #endif
     rank = 0;
@@ -239,7 +240,8 @@ struct cudecompCommInfo {
 
 #ifdef ENABLE_NVSHMEM
   nvshmem_team_t nvshmem_team = NVSHMEM_TEAM_INVALID;
-  uint64_t* nvshmem_signals = nullptr;
+  uint64_t* nvshmem_signals = nullptr;          // nranks signal words, followed by nvshmem_signal_set_value
+  uint64_t* nvshmem_signal_set_value = nullptr; // device word holding 1: source for mapped-peer signal writes
 #endif
 
   bool mnnvl_active = false; // flag to indicate whether communicator has MNNVL connections
@@ -580,6 +582,19 @@ static void setCommInfo(cudecompHandle_t& handle, cudecompGridDesc_t& grid_desc,
   info.ngroups = info.nranks / info.npergroup;
 }
 
+#ifdef ENABLE_NVSHMEM
+// Allocates the NVSHMEM signal words of a communicator plus one extra word set to 1, used as the device-memory source
+// of signal writes to mapped peers.
+static inline void allocateNvshmemSignals(cudecompCommInfo& comm_info) {
+  comm_info.nvshmem_signals = (uint64_t*)nvshmem_malloc((comm_info.nranks + 1) * sizeof(uint64_t));
+  if (!comm_info.nvshmem_signals) { THROW_NVSHMEM_ERROR("nvshmem_malloc failed"); }
+  comm_info.nvshmem_signal_set_value = comm_info.nvshmem_signals + comm_info.nranks;
+  CHECK_CUDA(cudaMemset(comm_info.nvshmem_signals, 0, comm_info.nranks * sizeof(uint64_t)));
+  const uint64_t one = 1;
+  CHECK_CUDA(cudaMemcpy(comm_info.nvshmem_signal_set_value, &one, sizeof(one), cudaMemcpyHostToDevice));
+}
+#endif
+
 static void createCommInfo(cudecompHandle_t& handle, cudecompGridDesc_t& grid_desc, bool need_nvshmem = false) {
   grid_desc->row_comm_info.reset();
   grid_desc->col_comm_info.reset();
@@ -609,17 +624,8 @@ static void createCommInfo(cudecompHandle_t& handle, cudecompGridDesc_t& grid_de
     }
     if (status != 0) { THROW_NVSHMEM_ERROR("nvshmem_team_split_2d failed"); }
 
-    grid_desc->row_comm_info.nvshmem_signals =
-        (uint64_t*)nvshmem_malloc(grid_desc->row_comm_info.nranks * sizeof(uint64_t));
-    if (!grid_desc->row_comm_info.nvshmem_signals) { THROW_NVSHMEM_ERROR("nvshmem_malloc failed"); }
-    CHECK_CUDA(
-        cudaMemset(grid_desc->row_comm_info.nvshmem_signals, 0, grid_desc->row_comm_info.nranks * sizeof(uint64_t)));
-
-    grid_desc->col_comm_info.nvshmem_signals =
-        (uint64_t*)nvshmem_malloc(grid_desc->col_comm_info.nranks * sizeof(uint64_t));
-    if (!grid_desc->col_comm_info.nvshmem_signals) { THROW_NVSHMEM_ERROR("nvshmem_malloc failed"); }
-    CHECK_CUDA(
-        cudaMemset(grid_desc->col_comm_info.nvshmem_signals, 0, grid_desc->col_comm_info.nranks * sizeof(uint64_t)));
+    allocateNvshmemSignals(grid_desc->row_comm_info);
+    allocateNvshmemSignals(grid_desc->col_comm_info);
   }
 #else
   if (need_nvshmem) { THROW_NOT_SUPPORTED("build does not support NVSHMEM communication backends."); }
