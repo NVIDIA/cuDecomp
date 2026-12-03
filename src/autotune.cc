@@ -344,30 +344,30 @@ void autotuneTransposeBackend(cudecompHandle_t handle, cudecompGridDesc_t grid_d
   };
 
   // Pencils of the four transposes for the current process grid
-  struct TransposePencils {
+  struct TransposePencilInfos {
     cudecompPencilInfo_t x0, x3, y0, y1, y2, y3, z1, z2;
   };
-  auto getPencils = [&]() {
-    TransposePencils p;
-    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &p.x0, 0, options->transpose_input_halo_extents[0],
+  auto getPencilInfos = [&]() {
+    TransposePencilInfos pinfo;
+    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo.x0, 0, options->transpose_input_halo_extents[0],
                                          options->transpose_input_padding[0]));
-    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &p.x3, 0, options->transpose_output_halo_extents[3],
+    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo.x3, 0, options->transpose_output_halo_extents[3],
                                          options->transpose_output_padding[3]));
 
-    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &p.y0, 1, options->transpose_output_halo_extents[0],
+    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo.y0, 1, options->transpose_output_halo_extents[0],
                                          options->transpose_output_padding[0]));
-    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &p.y1, 1, options->transpose_input_halo_extents[1],
+    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo.y1, 1, options->transpose_input_halo_extents[1],
                                          options->transpose_input_padding[1]));
-    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &p.y2, 1, options->transpose_output_halo_extents[2],
+    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo.y2, 1, options->transpose_output_halo_extents[2],
                                          options->transpose_output_padding[2]));
-    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &p.y3, 1, options->transpose_input_halo_extents[3],
+    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo.y3, 1, options->transpose_input_halo_extents[3],
                                          options->transpose_input_padding[3]));
 
-    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &p.z1, 2, options->transpose_output_halo_extents[1],
+    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo.z1, 2, options->transpose_output_halo_extents[1],
                                          options->transpose_output_padding[1]));
-    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &p.z2, 2, options->transpose_input_halo_extents[2],
+    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo.z2, 2, options->transpose_input_halo_extents[2],
                                          options->transpose_input_padding[2]));
-    return p;
+    return pinfo;
   };
 
   // Size the test data and workspace for the largest usable process grid (the workspace over all ranks), so that they
@@ -382,10 +382,10 @@ void autotuneTransposeBackend(cudecompHandle_t handle, cudecompGridDesc_t grid_d
     setProcessGridIndex(handle, grid_desc);
     if (!usablePdims()) continue;
 
-    auto p = getPencils();
-    int64_t size_x = std::max(p.x0.size, p.x3.size);
-    int64_t size_y = std::max(std::max(std::max(p.y0.size, p.y1.size), p.y2.size), p.y3.size);
-    int64_t size_z = std::max(p.z1.size, p.z2.size);
+    auto pinfo = getPencilInfos();
+    int64_t size_x = std::max(pinfo.x0.size, pinfo.x3.size);
+    int64_t size_y = std::max(std::max(std::max(pinfo.y0.size, pinfo.y1.size), pinfo.y2.size), pinfo.y3.size);
+    int64_t size_z = std::max(pinfo.z1.size, pinfo.z2.size);
     data_sz = std::max(data_sz, static_cast<size_t>(std::max(std::max(size_x, size_y), size_z)) *
                                     static_cast<size_t>(dtype_size));
 
@@ -471,12 +471,9 @@ void autotuneTransposeBackend(cudecompHandle_t handle, cudecompGridDesc_t grid_d
     grid_desc->config.pdims[1] = pdims[1];
     setProcessGridIndex(handle, grid_desc);
 
-    const auto pencils = getPencils();
-    const auto &pinfo_x0 = pencils.x0, &pinfo_x3 = pencils.x3;
-    const auto &pinfo_y0 = pencils.y0, &pinfo_y1 = pencils.y1, &pinfo_y2 = pencils.y2, &pinfo_y3 = pencils.y3;
-    const auto &pinfo_z1 = pencils.z1, &pinfo_z2 = pencils.z2;
-
     if (!usablePdims()) continue;
+
+    const auto pinfo = getPencilInfos();
 
     valid = true;
 
@@ -504,26 +501,26 @@ void autotuneTransposeBackend(cudecompHandle_t handle, cudecompGridDesc_t grid_d
         if (options->transpose_op_weights[0] != 0.0) {
           CHECK_CUDECOMP(cudecompTransposeXToY(handle, grid_desc, data,
                                                options->transpose_use_inplace_buffers[0] ? data : data2, w,
-                                               options->dtype, pinfo_x0.halo_extents, pinfo_y0.halo_extents,
-                                               pinfo_x0.padding, pinfo_y0.padding, 0));
+                                               options->dtype, pinfo.x0.halo_extents, pinfo.y0.halo_extents,
+                                               pinfo.x0.padding, pinfo.y0.padding, 0));
         }
         if (options->transpose_op_weights[1] != 0.0) {
           CHECK_CUDECOMP(cudecompTransposeYToZ(handle, grid_desc, data,
                                                options->transpose_use_inplace_buffers[1] ? data : data2, w,
-                                               options->dtype, pinfo_y1.halo_extents, pinfo_z1.halo_extents,
-                                               pinfo_y1.padding, pinfo_z1.padding, 0));
+                                               options->dtype, pinfo.y1.halo_extents, pinfo.z1.halo_extents,
+                                               pinfo.y1.padding, pinfo.z1.padding, 0));
         }
         if (options->transpose_op_weights[2] != 0.0) {
           CHECK_CUDECOMP(cudecompTransposeZToY(handle, grid_desc, data,
                                                options->transpose_use_inplace_buffers[2] ? data : data2, w,
-                                               options->dtype, pinfo_z2.halo_extents, pinfo_y2.halo_extents,
-                                               pinfo_z2.padding, pinfo_y2.padding, 0));
+                                               options->dtype, pinfo.z2.halo_extents, pinfo.y2.halo_extents,
+                                               pinfo.z2.padding, pinfo.y2.padding, 0));
         }
         if (options->transpose_op_weights[3] != 0.0) {
           CHECK_CUDECOMP(cudecompTransposeYToX(handle, grid_desc, data,
                                                options->transpose_use_inplace_buffers[3] ? data : data2, w,
-                                               options->dtype, pinfo_y3.halo_extents, pinfo_x3.halo_extents,
-                                               pinfo_y3.padding, pinfo_x3.padding, 0));
+                                               options->dtype, pinfo.y3.halo_extents, pinfo.x3.halo_extents,
+                                               pinfo.y3.padding, pinfo.x3.padding, 0));
         }
       };
 
@@ -547,29 +544,29 @@ void autotuneTransposeBackend(cudecompHandle_t handle, cudecompGridDesc_t grid_d
         if (options->transpose_op_weights[0] != 0.0) {
           CHECK_CUDECOMP(cudecompTransposeXToY(handle, grid_desc, data,
                                                options->transpose_use_inplace_buffers[0] ? data : data2, w,
-                                               options->dtype, pinfo_x0.halo_extents, pinfo_y0.halo_extents,
-                                               pinfo_x0.padding, pinfo_y0.padding, 0));
+                                               options->dtype, pinfo.x0.halo_extents, pinfo.y0.halo_extents,
+                                               pinfo.x0.padding, pinfo.y0.padding, 0));
         }
         CHECK_CUDA(cudaEventRecord(events[b + 1], 0));
         if (options->transpose_op_weights[1] != 0.0) {
           CHECK_CUDECOMP(cudecompTransposeYToZ(handle, grid_desc, data,
                                                options->transpose_use_inplace_buffers[1] ? data : data2, w,
-                                               options->dtype, pinfo_y1.halo_extents, pinfo_z1.halo_extents,
-                                               pinfo_y1.padding, pinfo_z1.padding, 0));
+                                               options->dtype, pinfo.y1.halo_extents, pinfo.z1.halo_extents,
+                                               pinfo.y1.padding, pinfo.z1.padding, 0));
         }
         CHECK_CUDA(cudaEventRecord(events[b + 2], 0));
         if (options->transpose_op_weights[2] != 0.0) {
           CHECK_CUDECOMP(cudecompTransposeZToY(handle, grid_desc, data,
                                                options->transpose_use_inplace_buffers[2] ? data : data2, w,
-                                               options->dtype, pinfo_z2.halo_extents, pinfo_y2.halo_extents,
-                                               pinfo_z2.padding, pinfo_y2.padding, 0));
+                                               options->dtype, pinfo.z2.halo_extents, pinfo.y2.halo_extents,
+                                               pinfo.z2.padding, pinfo.y2.padding, 0));
         }
         CHECK_CUDA(cudaEventRecord(events[b + 3], 0));
         if (options->transpose_op_weights[3] != 0.0) {
           CHECK_CUDECOMP(cudecompTransposeYToX(handle, grid_desc, data,
                                                options->transpose_use_inplace_buffers[3] ? data : data2, w,
-                                               options->dtype, pinfo_y3.halo_extents, pinfo_x3.halo_extents,
-                                               pinfo_y3.padding, pinfo_x3.padding, 0));
+                                               options->dtype, pinfo.y3.halo_extents, pinfo.x3.halo_extents,
+                                               pinfo.y3.padding, pinfo.x3.padding, 0));
         }
         CHECK_CUDA(cudaEventRecord(events[b + 4], 0));
 
