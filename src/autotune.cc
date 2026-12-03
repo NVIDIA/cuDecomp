@@ -79,6 +79,12 @@ using cudaBufferGuard = std::unique_ptr<void, cudaBufferGuardDeleter>;
 using transposeWorkspaceGuard = std::unique_ptr<void, workspaceGuardDeleter<cudecompTransposeCommBackend_t>>;
 using haloWorkspaceGuard = std::unique_ptr<void, workspaceGuardDeleter<cudecompHaloCommBackend_t>>;
 
+// Returns true if both pencil dimensions of the process grid divide the distributed global grid evenly.
+static bool isEvenDecomposition(const int32_t (&pdims)[2], const int32_t (&gdims_dist)[3]) {
+  return gdims_dist[0] % pdims[0] == 0 && gdims_dist[1] % pdims[0] == 0 && gdims_dist[1] % pdims[1] == 0 &&
+         gdims_dist[2] % pdims[1] == 0;
+}
+
 static std::vector<int> getFactors(int N) {
   std::vector<int> factors;
   for (int i = 1; i <= std::sqrt(N); ++i) {
@@ -323,12 +329,141 @@ void autotuneTransposeBackend(cudecompHandle_t handle, cudecompGridDesc_t grid_d
   void* work_nvshmem = nullptr;
 
   cudaBufferGuard data_guard;
-  cudaBufferGuard data2_guard;
   transposeWorkspaceGuard work_guard(nullptr, {handle, grid_desc, CUDECOMP_TRANSPOSE_COMM_MPI_P2P});
   transposeWorkspaceGuard work_nvshmem_guard(nullptr, {handle, grid_desc, CUDECOMP_TRANSPOSE_COMM_NVSHMEM});
 
+  // Process grids to skip: those with empty pencils and, unless allowed, uneven decompositions.
+  auto usablePdims = [&]() {
+    // Skip any decompositions with empty pencils
+    if (grid_desc->config.pdims[0] > std::min(grid_desc->config.gdims_dist[0], grid_desc->config.gdims_dist[1]) ||
+        grid_desc->config.pdims[1] > std::min(grid_desc->config.gdims_dist[1], grid_desc->config.gdims_dist[2])) {
+      return false;
+    }
+    return options->allow_uneven_decompositions ||
+           isEvenDecomposition(grid_desc->config.pdims, grid_desc->config.gdims_dist);
+  };
+
+  // Pencils of the four transposes for the current process grid
+  struct TransposePencilInfos {
+    cudecompPencilInfo_t x0, x3, y0, y1, y2, y3, z1, z2;
+  };
+  auto getPencilInfos = [&]() {
+    TransposePencilInfos pinfo;
+    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo.x0, 0, options->transpose_input_halo_extents[0],
+                                         options->transpose_input_padding[0]));
+    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo.x3, 0, options->transpose_output_halo_extents[3],
+                                         options->transpose_output_padding[3]));
+
+    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo.y0, 1, options->transpose_output_halo_extents[0],
+                                         options->transpose_output_padding[0]));
+    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo.y1, 1, options->transpose_input_halo_extents[1],
+                                         options->transpose_input_padding[1]));
+    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo.y2, 1, options->transpose_output_halo_extents[2],
+                                         options->transpose_output_padding[2]));
+    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo.y3, 1, options->transpose_input_halo_extents[3],
+                                         options->transpose_input_padding[3]));
+
+    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo.z1, 2, options->transpose_output_halo_extents[1],
+                                         options->transpose_output_padding[1]));
+    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo.z2, 2, options->transpose_input_halo_extents[2],
+                                         options->transpose_input_padding[2]));
+    return pinfo;
+  };
+
+  // Size the test data and workspace for the largest usable process grid (the workspace over all ranks), so that they
+  // are allocated once, before the trials, instead of being reallocated larger as the process grids change.
+  int64_t dtype_size;
+  CHECK_CUDECOMP(cudecompGetDataTypeSize(options->dtype, &dtype_size));
   size_t data_sz = 0;
   size_t work_sz = 0;
+  for (auto& pdims : pdim_list) {
+    grid_desc->config.pdims[0] = pdims[0];
+    grid_desc->config.pdims[1] = pdims[1];
+    setProcessGridIndex(handle, grid_desc);
+    if (!usablePdims()) continue;
+
+    auto pinfo = getPencilInfos();
+    int64_t size_x = std::max(pinfo.x0.size, pinfo.x3.size);
+    int64_t size_y = std::max(std::max(std::max(pinfo.y0.size, pinfo.y1.size), pinfo.y2.size), pinfo.y3.size);
+    int64_t size_z = std::max(pinfo.z1.size, pinfo.z2.size);
+    data_sz = std::max(data_sz, static_cast<size_t>(std::max(std::max(size_x, size_y), size_z)) *
+                                    static_cast<size_t>(dtype_size));
+
+    int64_t num_elements_work;
+    CHECK_CUDECOMP(cudecompGetTransposeWorkspaceSize(handle, grid_desc, &num_elements_work));
+    work_sz = std::max(work_sz, static_cast<size_t>(num_elements_work) * static_cast<size_t>(dtype_size));
+  }
+
+  // For nvshmem, buffers must be the same size. Find global maximums.
+  CHECK_MPI(MPI_Allreduce(MPI_IN_PLACE, &work_sz, 1, mpiSizeTDatatype(), MPI_MAX, handle->mpi_comm));
+
+  // Allocate test data and workspace. data2 shares the allocation of data, starting at the next
+  // CUDECOMP_WORKSPACE_ALIGN_BYTES boundary after it.
+  const size_t data2_offset =
+      (data_sz + CUDECOMP_WORKSPACE_ALIGN_BYTES - 1) / CUDECOMP_WORKSPACE_ALIGN_BYTES * CUDECOMP_WORKSPACE_ALIGN_BYTES;
+  const size_t data_alloc_sz = need_data2 ? data2_offset + data_sz : data_sz;
+  if (data_alloc_sz > 0) {
+    CHECK_CUDA(cudaMalloc(&data, data_alloc_sz));
+    data_guard.reset(data);
+    if (need_data2) { data2 = static_cast<char*>(data) + data2_offset; }
+  }
+  if (work_sz > 0) {
+    if (need_nvshmem) {
+#ifdef ENABLE_NVSHMEM
+      // Temporarily set backend to force nvshmem_malloc path in cudecompMalloc/Free
+      auto tmp = grid_desc->config.transpose_comm_backend;
+      grid_desc->config.transpose_comm_backend = CUDECOMP_TRANSPOSE_COMM_NVSHMEM;
+      CHECK_CUDECOMP(cudecompMalloc(handle, grid_desc, reinterpret_cast<void**>(&work_nvshmem), work_sz));
+      grid_desc->config.transpose_comm_backend = tmp;
+      work_nvshmem_guard = transposeWorkspaceGuard(work_nvshmem, {handle, grid_desc, CUDECOMP_TRANSPOSE_COMM_NVSHMEM});
+
+      if (need_non_nvshmem) {
+        // Check if there is enough memory for separate non-NVSHMEM allocated work buffer
+        const bool allow_nvshmem_workspace_fallback = !handle->cuda_cumem_enable && !handle->nccl_enable_ubr;
+        auto ret = cudaMalloc(&work, work_sz);
+        int any_oom = (ret == cudaErrorMemoryAllocation);
+        CHECK_MPI(MPI_Allreduce(MPI_IN_PLACE, &any_oom, 1, MPI_INT, MPI_LOR, handle->mpi_comm));
+        if (any_oom) {
+          if (ret == cudaSuccess) {
+            CHECK_CUDA(cudaFree(work));
+            work = nullptr;
+          } else if (ret == cudaErrorMemoryAllocation) {
+            cudaGetLastError(); // Reset CUDA error state
+          } else {
+            CHECK_CUDA(ret);
+          }
+          if (!allow_nvshmem_workspace_fallback) {
+            THROW_CUDA_ERROR(
+                "Cannot allocate separate non-NVSHMEM workspace during autotuning while cuMem or NCCL user buffer "
+                "registration is enabled.");
+          }
+          if (handle->rank == 0) {
+            printf("CUDECOMP:WARN: Cannot allocate separate workspace for non-NVSHMEM backends during "
+                   "autotuning. Using NVSHMEM allocated workspace for all backends, which may cause issues "
+                   "for some MPI implementations. See documentation for more details and suggested workarounds.\n");
+          }
+          work = work_nvshmem;
+        } else {
+          CHECK_CUDA(ret);
+          CHECK_CUDA(cudaFree(work));
+          auto backend = (need_nccl) ? CUDECOMP_TRANSPOSE_COMM_NCCL : CUDECOMP_TRANSPOSE_COMM_MPI_P2P;
+          tmp = grid_desc->config.transpose_comm_backend;
+          grid_desc->config.transpose_comm_backend = backend;
+          CHECK_CUDECOMP(cudecompMalloc(handle, grid_desc, reinterpret_cast<void**>(&work), work_sz));
+          grid_desc->config.transpose_comm_backend = tmp;
+          work_guard = transposeWorkspaceGuard(work, {handle, grid_desc, backend});
+        }
+      }
+#endif
+    } else {
+      auto backend = (need_nccl) ? CUDECOMP_TRANSPOSE_COMM_NCCL : CUDECOMP_TRANSPOSE_COMM_MPI_P2P;
+      auto tmp = grid_desc->config.transpose_comm_backend;
+      grid_desc->config.transpose_comm_backend = backend;
+      CHECK_CUDECOMP(cudecompMalloc(handle, grid_desc, reinterpret_cast<void**>(&work), work_sz));
+      grid_desc->config.transpose_comm_backend = tmp;
+      work_guard = transposeWorkspaceGuard(work, {handle, grid_desc, backend});
+    }
+  }
 
   bool valid = false;
   for (auto& pdims : pdim_list) {
@@ -336,151 +471,11 @@ void autotuneTransposeBackend(cudecompHandle_t handle, cudecompGridDesc_t grid_d
     grid_desc->config.pdims[1] = pdims[1];
     setProcessGridIndex(handle, grid_desc);
 
-    cudecompPencilInfo_t pinfo_x0, pinfo_x3;
-    cudecompPencilInfo_t pinfo_y0, pinfo_y1, pinfo_y2, pinfo_y3;
-    cudecompPencilInfo_t pinfo_z1, pinfo_z2;
-    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo_x0, 0, options->transpose_input_halo_extents[0],
-                                         options->transpose_input_padding[0]));
-    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo_x3, 0, options->transpose_output_halo_extents[3],
-                                         options->transpose_output_padding[3]));
+    if (!usablePdims()) continue;
 
-    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo_y0, 1, options->transpose_output_halo_extents[0],
-                                         options->transpose_output_padding[0]));
-    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo_y1, 1, options->transpose_input_halo_extents[1],
-                                         options->transpose_input_padding[1]));
-    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo_y2, 1, options->transpose_output_halo_extents[2],
-                                         options->transpose_output_padding[2]));
-    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo_y3, 1, options->transpose_input_halo_extents[3],
-                                         options->transpose_input_padding[3]));
-
-    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo_z1, 2, options->transpose_output_halo_extents[1],
-                                         options->transpose_output_padding[1]));
-    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo_z2, 2, options->transpose_input_halo_extents[2],
-                                         options->transpose_input_padding[2]));
-
-    // Skip any decompositions with empty pencils
-    if (grid_desc->config.pdims[0] > std::min(grid_desc->config.gdims_dist[0], grid_desc->config.gdims_dist[1]) ||
-        grid_desc->config.pdims[1] > std::min(grid_desc->config.gdims_dist[1], grid_desc->config.gdims_dist[2])) {
-      continue;
-    }
-
-    // Skip any uneven decompositions, if disabled
-    if (!options->allow_uneven_decompositions && (grid_desc->config.gdims_dist[0] % grid_desc->config.pdims[0] != 0 ||
-                                                  grid_desc->config.gdims_dist[1] % grid_desc->config.pdims[0] != 0 ||
-                                                  grid_desc->config.gdims_dist[1] % grid_desc->config.pdims[1] != 0 ||
-                                                  grid_desc->config.gdims_dist[2] % grid_desc->config.pdims[1] != 0)) {
-      continue;
-    }
+    const auto pinfo = getPencilInfos();
 
     valid = true;
-
-    // Allocate test data
-    int64_t num_elements_work;
-    CHECK_CUDECOMP(cudecompGetTransposeWorkspaceSize(handle, grid_desc, &num_elements_work));
-    int64_t dtype_size;
-    CHECK_CUDECOMP(cudecompGetDataTypeSize(options->dtype, &dtype_size));
-    int64_t size_x = std::max(pinfo_x0.size, pinfo_x3.size);
-    int64_t size_y = std::max(std::max(std::max(pinfo_y0.size, pinfo_y1.size), pinfo_y2.size), pinfo_y3.size);
-    int64_t size_z = std::max(pinfo_z1.size, pinfo_z2.size);
-    size_t data_sz_new =
-        static_cast<size_t>(std::max(std::max(size_x, size_y), size_z)) * static_cast<size_t>(dtype_size);
-    size_t work_sz_new = static_cast<size_t>(num_elements_work) * static_cast<size_t>(dtype_size);
-    if (data_sz_new > data_sz) {
-      data_sz = data_sz_new;
-      if (data) {
-        data_guard.release();
-        CHECK_CUDA(cudaFree(data));
-      }
-      CHECK_CUDA(cudaMalloc(&data, data_sz));
-      data_guard.reset(data);
-      if (need_data2) {
-        if (data2) {
-          data2_guard.release();
-          CHECK_CUDA(cudaFree(data2));
-        }
-        CHECK_CUDA(cudaMalloc(&data2, data_sz));
-        data2_guard.reset(data2);
-      }
-    }
-
-    // For nvshmem, buffers must be the same size. Find global maximums.
-    CHECK_MPI(MPI_Allreduce(MPI_IN_PLACE, &work_sz_new, 1, mpiSizeTDatatype(), MPI_MAX, handle->mpi_comm));
-
-    if (work_sz_new > work_sz) {
-      work_sz = work_sz_new;
-      if (need_nvshmem) {
-#ifdef ENABLE_NVSHMEM
-        if (work && work != work_nvshmem) {
-          auto tmp = grid_desc->config.transpose_comm_backend;
-          grid_desc->config.transpose_comm_backend =
-              (need_nccl) ? CUDECOMP_TRANSPOSE_COMM_NCCL : CUDECOMP_TRANSPOSE_COMM_MPI_P2P;
-          work_guard.release();
-          CHECK_CUDECOMP(cudecompFree(handle, grid_desc, work));
-          grid_desc->config.transpose_comm_backend = tmp;
-        }
-        // Temporarily set backend to force nvshmem_malloc path in cudecompMalloc/Free
-        auto tmp = grid_desc->config.transpose_comm_backend;
-        grid_desc->config.transpose_comm_backend = CUDECOMP_TRANSPOSE_COMM_NVSHMEM;
-        if (work_nvshmem) {
-          work_nvshmem_guard.release();
-          CHECK_CUDECOMP(cudecompFree(handle, grid_desc, work_nvshmem));
-        }
-        CHECK_CUDECOMP(cudecompMalloc(handle, grid_desc, reinterpret_cast<void**>(&work_nvshmem), work_sz));
-        grid_desc->config.transpose_comm_backend = tmp;
-        work_nvshmem_guard =
-            transposeWorkspaceGuard(work_nvshmem, {handle, grid_desc, CUDECOMP_TRANSPOSE_COMM_NVSHMEM});
-
-        if (need_non_nvshmem) {
-          // Check if there is enough memory for separate non-NVSHMEM allocated work buffer
-          const bool allow_nvshmem_workspace_fallback = !handle->cuda_cumem_enable && !handle->nccl_enable_ubr;
-          auto ret = cudaMalloc(&work, work_sz);
-          int any_oom = (ret == cudaErrorMemoryAllocation);
-          CHECK_MPI(MPI_Allreduce(MPI_IN_PLACE, &any_oom, 1, MPI_INT, MPI_LOR, handle->mpi_comm));
-          if (any_oom) {
-            if (ret == cudaSuccess) {
-              CHECK_CUDA(cudaFree(work));
-              work = nullptr;
-            } else if (ret == cudaErrorMemoryAllocation) {
-              cudaGetLastError(); // Reset CUDA error state
-            } else {
-              CHECK_CUDA(ret);
-            }
-            if (!allow_nvshmem_workspace_fallback) {
-              THROW_CUDA_ERROR(
-                  "Cannot allocate separate non-NVSHMEM workspace during autotuning while cuMem or NCCL user buffer "
-                  "registration is enabled.");
-            }
-            if (handle->rank == 0) {
-              printf("CUDECOMP:WARN: Cannot allocate separate workspace for non-NVSHMEM backends during "
-                     "autotuning. Using NVSHMEM allocated workspace for all backends, which may cause issues "
-                     "for some MPI implementations. See documentation for more details and suggested workarounds.\n");
-            }
-            work = work_nvshmem;
-          } else {
-            CHECK_CUDA(ret);
-            CHECK_CUDA(cudaFree(work));
-            auto backend = (need_nccl) ? CUDECOMP_TRANSPOSE_COMM_NCCL : CUDECOMP_TRANSPOSE_COMM_MPI_P2P;
-            tmp = grid_desc->config.transpose_comm_backend;
-            grid_desc->config.transpose_comm_backend = backend;
-            CHECK_CUDECOMP(cudecompMalloc(handle, grid_desc, reinterpret_cast<void**>(&work), work_sz));
-            grid_desc->config.transpose_comm_backend = tmp;
-            work_guard = transposeWorkspaceGuard(work, {handle, grid_desc, backend});
-          }
-        }
-#endif
-      } else {
-        auto backend = (need_nccl) ? CUDECOMP_TRANSPOSE_COMM_NCCL : CUDECOMP_TRANSPOSE_COMM_MPI_P2P;
-        auto tmp = grid_desc->config.transpose_comm_backend;
-        grid_desc->config.transpose_comm_backend = backend;
-        if (work) {
-          work_guard.release();
-          CHECK_CUDECOMP(cudecompFree(handle, grid_desc, work));
-        }
-        CHECK_CUDECOMP(cudecompMalloc(handle, grid_desc, reinterpret_cast<void**>(&work), work_sz));
-        grid_desc->config.transpose_comm_backend = tmp;
-        work_guard = transposeWorkspaceGuard(work, {handle, grid_desc, backend});
-      }
-    }
 
     // Create test row and column communicators
     createCommInfo(handle, grid_desc, need_nvshmem);
@@ -506,26 +501,26 @@ void autotuneTransposeBackend(cudecompHandle_t handle, cudecompGridDesc_t grid_d
         if (options->transpose_op_weights[0] != 0.0) {
           CHECK_CUDECOMP(cudecompTransposeXToY(handle, grid_desc, data,
                                                options->transpose_use_inplace_buffers[0] ? data : data2, w,
-                                               options->dtype, pinfo_x0.halo_extents, pinfo_y0.halo_extents,
-                                               pinfo_x0.padding, pinfo_y0.padding, 0));
+                                               options->dtype, pinfo.x0.halo_extents, pinfo.y0.halo_extents,
+                                               pinfo.x0.padding, pinfo.y0.padding, 0));
         }
         if (options->transpose_op_weights[1] != 0.0) {
           CHECK_CUDECOMP(cudecompTransposeYToZ(handle, grid_desc, data,
                                                options->transpose_use_inplace_buffers[1] ? data : data2, w,
-                                               options->dtype, pinfo_y1.halo_extents, pinfo_z1.halo_extents,
-                                               pinfo_y1.padding, pinfo_z1.padding, 0));
+                                               options->dtype, pinfo.y1.halo_extents, pinfo.z1.halo_extents,
+                                               pinfo.y1.padding, pinfo.z1.padding, 0));
         }
         if (options->transpose_op_weights[2] != 0.0) {
           CHECK_CUDECOMP(cudecompTransposeZToY(handle, grid_desc, data,
                                                options->transpose_use_inplace_buffers[2] ? data : data2, w,
-                                               options->dtype, pinfo_z2.halo_extents, pinfo_y2.halo_extents,
-                                               pinfo_z2.padding, pinfo_y2.padding, 0));
+                                               options->dtype, pinfo.z2.halo_extents, pinfo.y2.halo_extents,
+                                               pinfo.z2.padding, pinfo.y2.padding, 0));
         }
         if (options->transpose_op_weights[3] != 0.0) {
           CHECK_CUDECOMP(cudecompTransposeYToX(handle, grid_desc, data,
                                                options->transpose_use_inplace_buffers[3] ? data : data2, w,
-                                               options->dtype, pinfo_y3.halo_extents, pinfo_x3.halo_extents,
-                                               pinfo_y3.padding, pinfo_x3.padding, 0));
+                                               options->dtype, pinfo.y3.halo_extents, pinfo.x3.halo_extents,
+                                               pinfo.y3.padding, pinfo.x3.padding, 0));
         }
       };
 
@@ -549,29 +544,29 @@ void autotuneTransposeBackend(cudecompHandle_t handle, cudecompGridDesc_t grid_d
         if (options->transpose_op_weights[0] != 0.0) {
           CHECK_CUDECOMP(cudecompTransposeXToY(handle, grid_desc, data,
                                                options->transpose_use_inplace_buffers[0] ? data : data2, w,
-                                               options->dtype, pinfo_x0.halo_extents, pinfo_y0.halo_extents,
-                                               pinfo_x0.padding, pinfo_y0.padding, 0));
+                                               options->dtype, pinfo.x0.halo_extents, pinfo.y0.halo_extents,
+                                               pinfo.x0.padding, pinfo.y0.padding, 0));
         }
         CHECK_CUDA(cudaEventRecord(events[b + 1], 0));
         if (options->transpose_op_weights[1] != 0.0) {
           CHECK_CUDECOMP(cudecompTransposeYToZ(handle, grid_desc, data,
                                                options->transpose_use_inplace_buffers[1] ? data : data2, w,
-                                               options->dtype, pinfo_y1.halo_extents, pinfo_z1.halo_extents,
-                                               pinfo_y1.padding, pinfo_z1.padding, 0));
+                                               options->dtype, pinfo.y1.halo_extents, pinfo.z1.halo_extents,
+                                               pinfo.y1.padding, pinfo.z1.padding, 0));
         }
         CHECK_CUDA(cudaEventRecord(events[b + 2], 0));
         if (options->transpose_op_weights[2] != 0.0) {
           CHECK_CUDECOMP(cudecompTransposeZToY(handle, grid_desc, data,
                                                options->transpose_use_inplace_buffers[2] ? data : data2, w,
-                                               options->dtype, pinfo_z2.halo_extents, pinfo_y2.halo_extents,
-                                               pinfo_z2.padding, pinfo_y2.padding, 0));
+                                               options->dtype, pinfo.z2.halo_extents, pinfo.y2.halo_extents,
+                                               pinfo.z2.padding, pinfo.y2.padding, 0));
         }
         CHECK_CUDA(cudaEventRecord(events[b + 3], 0));
         if (options->transpose_op_weights[3] != 0.0) {
           CHECK_CUDECOMP(cudecompTransposeYToX(handle, grid_desc, data,
                                                options->transpose_use_inplace_buffers[3] ? data : data2, w,
-                                               options->dtype, pinfo_y3.halo_extents, pinfo_x3.halo_extents,
-                                               pinfo_y3.padding, pinfo_x3.padding, 0));
+                                               options->dtype, pinfo.y3.halo_extents, pinfo.x3.halo_extents,
+                                               pinfo.y3.padding, pinfo.x3.padding, 0));
         }
         CHECK_CUDA(cudaEventRecord(events[b + 4], 0));
 
@@ -722,10 +717,6 @@ void autotuneTransposeBackend(cudecompHandle_t handle, cudecompGridDesc_t grid_d
 
   data_guard.release();
   CHECK_CUDA(cudaFree(data));
-  if (need_data2) {
-    data2_guard.release();
-    CHECK_CUDA(cudaFree(data2));
-  }
 
   // Set handle to best option (broadcast from rank 0 for consistency)
   CHECK_MPI(MPI_Bcast(&comm_backend_best, sizeof(cudecompTransposeCommBackend_t), MPI_CHAR, 0, handle->mpi_comm));
@@ -819,8 +810,109 @@ void autotuneHaloBackend(cudecompHandle_t handle, cudecompGridDesc_t grid_desc,
   haloWorkspaceGuard work_guard(nullptr, {handle, grid_desc, CUDECOMP_HALO_COMM_MPI});
   haloWorkspaceGuard work_nvshmem_guard(nullptr, {handle, grid_desc, CUDECOMP_HALO_COMM_NVSHMEM});
 
+  // Process grids to skip: those with empty pencils and, unless allowed, uneven decompositions.
+  auto usablePdims = [&]() {
+    // Skip any decompositions with empty pencils
+    if ((options->halo_axis == 0 && (grid_desc->config.pdims[0] > grid_desc->config.gdims_dist[1] ||
+                                     grid_desc->config.pdims[1] > grid_desc->config.gdims_dist[2])) ||
+        (options->halo_axis == 1 && (grid_desc->config.pdims[0] > grid_desc->config.gdims_dist[0] ||
+                                     grid_desc->config.pdims[1] > grid_desc->config.gdims_dist[2])) ||
+        (options->halo_axis == 2 && (grid_desc->config.pdims[0] > grid_desc->config.gdims_dist[0] ||
+                                     grid_desc->config.pdims[1] > grid_desc->config.gdims_dist[1]))) {
+      return false;
+    }
+    return options->allow_uneven_decompositions ||
+           isEvenDecomposition(grid_desc->config.pdims, grid_desc->config.gdims_dist);
+  };
+
+  // Size the test data and workspace for the largest usable process grid (the workspace over all ranks), so that they
+  // are allocated once, before the trials, instead of being reallocated larger as the process grids change.
+  int64_t dtype_size;
+  CHECK_CUDECOMP(cudecompGetDataTypeSize(options->dtype, &dtype_size));
   size_t data_sz = 0;
   size_t work_sz = 0;
+  for (auto& pdims : pdim_list) {
+    grid_desc->config.pdims[0] = pdims[0];
+    grid_desc->config.pdims[1] = pdims[1];
+    setProcessGridIndex(handle, grid_desc);
+    if (!usablePdims()) continue;
+
+    cudecompPencilInfo_t pinfo;
+    CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo, options->halo_axis, options->halo_extents,
+                                         options->halo_padding));
+    data_sz = std::max(data_sz, static_cast<size_t>(pinfo.size) * static_cast<size_t>(dtype_size));
+
+    int64_t num_elements_work;
+    CHECK_CUDECOMP(
+        cudecompGetHaloWorkspaceSize(handle, grid_desc, options->halo_axis, options->halo_extents, &num_elements_work));
+    work_sz = std::max(work_sz, static_cast<size_t>(num_elements_work) * static_cast<size_t>(dtype_size));
+  }
+
+  // For nvshmem, buffers must be the same size. Find global maximums.
+  CHECK_MPI(MPI_Allreduce(MPI_IN_PLACE, &work_sz, 1, mpiSizeTDatatype(), MPI_MAX, handle->mpi_comm));
+
+  // Allocate test data and workspace
+  if (data_sz > 0) {
+    CHECK_CUDA(cudaMalloc(&data, data_sz));
+    data_guard.reset(data);
+  }
+  if (work_sz > 0) {
+    if (need_nvshmem) {
+#ifdef ENABLE_NVSHMEM
+      // Temporarily set backend to force nvshmem_malloc path in cudecompMalloc/Free
+      auto tmp = grid_desc->config.halo_comm_backend;
+      grid_desc->config.halo_comm_backend = CUDECOMP_HALO_COMM_NVSHMEM;
+      CHECK_CUDECOMP(cudecompMalloc(handle, grid_desc, reinterpret_cast<void**>(&work_nvshmem), work_sz));
+      grid_desc->config.halo_comm_backend = tmp;
+      work_nvshmem_guard = haloWorkspaceGuard(work_nvshmem, {handle, grid_desc, CUDECOMP_HALO_COMM_NVSHMEM});
+
+      if (need_non_nvshmem) {
+        // Check if there is enough memory for separate non-NVSHMEM allocated work buffer
+        const bool allow_nvshmem_workspace_fallback = !handle->cuda_cumem_enable && !handle->nccl_enable_ubr;
+        auto ret = cudaMalloc(&work, work_sz);
+        int any_oom = (ret == cudaErrorMemoryAllocation);
+        CHECK_MPI(MPI_Allreduce(MPI_IN_PLACE, &any_oom, 1, MPI_INT, MPI_LOR, handle->mpi_comm));
+        if (any_oom) {
+          if (ret == cudaSuccess) {
+            CHECK_CUDA(cudaFree(work));
+            work = nullptr;
+          } else if (ret == cudaErrorMemoryAllocation) {
+            cudaGetLastError(); // Reset CUDA error state
+          } else {
+            CHECK_CUDA(ret);
+          }
+          if (!allow_nvshmem_workspace_fallback) {
+            THROW_CUDA_ERROR(
+                "Cannot allocate separate non-NVSHMEM workspace during autotuning while cuMem or NCCL user buffer "
+                "registration is enabled.");
+          }
+          if (handle->rank == 0) {
+            printf("CUDECOMP:WARN: Cannot allocate separate workspace for non-NVSHMEM backends during "
+                   "autotuning. Using NVSHMEM allocated workspace for all backends, which may cause issues "
+                   "for some MPI implementations. See documentation for more details and suggested workarounds.\n");
+          }
+          work = work_nvshmem;
+        } else {
+          CHECK_CUDA(ret);
+          CHECK_CUDA(cudaFree(work));
+          auto backend = (need_nccl) ? CUDECOMP_HALO_COMM_NCCL : CUDECOMP_HALO_COMM_MPI;
+          tmp = grid_desc->config.halo_comm_backend;
+          grid_desc->config.halo_comm_backend = backend;
+          CHECK_CUDECOMP(cudecompMalloc(handle, grid_desc, reinterpret_cast<void**>(&work), work_sz));
+          grid_desc->config.halo_comm_backend = tmp;
+          work_guard = haloWorkspaceGuard(work, {handle, grid_desc, backend});
+        }
+      }
+#endif
+    } else {
+      auto backend = (need_nccl) ? CUDECOMP_HALO_COMM_NCCL : CUDECOMP_HALO_COMM_MPI;
+      auto tmp = grid_desc->config.halo_comm_backend;
+      grid_desc->config.halo_comm_backend = backend;
+      CHECK_CUDECOMP(cudecompMalloc(handle, grid_desc, reinterpret_cast<void**>(&work), work_sz));
+      grid_desc->config.halo_comm_backend = tmp;
+      work_guard = haloWorkspaceGuard(work, {handle, grid_desc, backend});
+    }
+  }
 
   bool valid = false;
   for (auto& pdims : pdim_list) {
@@ -832,120 +924,9 @@ void autotuneHaloBackend(cudecompHandle_t handle, cudecompGridDesc_t grid_desc,
     CHECK_CUDECOMP(cudecompGetPencilInfo(handle, grid_desc, &pinfo, options->halo_axis, options->halo_extents,
                                          options->halo_padding));
 
-    // Skip any decompositions with empty pencils
-    if ((options->halo_axis == 0 && (grid_desc->config.pdims[0] > grid_desc->config.gdims_dist[1] ||
-                                     grid_desc->config.pdims[1] > grid_desc->config.gdims_dist[2])) ||
-        (options->halo_axis == 1 && (grid_desc->config.pdims[0] > grid_desc->config.gdims_dist[0] ||
-                                     grid_desc->config.pdims[1] > grid_desc->config.gdims_dist[2])) ||
-        (options->halo_axis == 2 && (grid_desc->config.pdims[0] > grid_desc->config.gdims_dist[0] ||
-                                     grid_desc->config.pdims[1] > grid_desc->config.gdims_dist[1]))) {
-      continue;
-    }
-
-    // Skip any uneven decompositions, if disabled
-    if (!options->allow_uneven_decompositions && (grid_desc->config.gdims_dist[0] % grid_desc->config.pdims[0] != 0 ||
-                                                  grid_desc->config.gdims_dist[1] % grid_desc->config.pdims[0] != 0 ||
-                                                  grid_desc->config.gdims_dist[1] % grid_desc->config.pdims[1] != 0 ||
-                                                  grid_desc->config.gdims_dist[2] % grid_desc->config.pdims[1] != 0)) {
-      continue;
-    }
+    if (!usablePdims()) continue;
 
     valid = true;
-
-    // Allocate test data
-    int64_t num_elements_work;
-    CHECK_CUDECOMP(
-        cudecompGetHaloWorkspaceSize(handle, grid_desc, options->halo_axis, options->halo_extents, &num_elements_work));
-    int64_t dtype_size;
-    CHECK_CUDECOMP(cudecompGetDataTypeSize(options->dtype, &dtype_size));
-    size_t data_sz_new = static_cast<size_t>(pinfo.size) * static_cast<size_t>(dtype_size);
-    size_t work_sz_new = static_cast<size_t>(num_elements_work) * static_cast<size_t>(dtype_size);
-    if (data_sz_new > data_sz) {
-      data_sz = data_sz_new;
-      if (data) {
-        data_guard.release();
-        CHECK_CUDA(cudaFree(data));
-      }
-      CHECK_CUDA(cudaMalloc(&data, data_sz));
-      data_guard.reset(data);
-    }
-
-    // For nvshmem, buffers must be the same size. Find global maximums.
-    CHECK_MPI(MPI_Allreduce(MPI_IN_PLACE, &work_sz_new, 1, mpiSizeTDatatype(), MPI_MAX, handle->mpi_comm));
-
-    if (work_sz_new > work_sz) {
-      work_sz = work_sz_new;
-      if (need_nvshmem) {
-#ifdef ENABLE_NVSHMEM
-        if (work && work != work_nvshmem) {
-          auto tmp = grid_desc->config.halo_comm_backend;
-          grid_desc->config.halo_comm_backend = (need_nccl) ? CUDECOMP_HALO_COMM_NCCL : CUDECOMP_HALO_COMM_MPI;
-          work_guard.release();
-          CHECK_CUDECOMP(cudecompFree(handle, grid_desc, work));
-          grid_desc->config.halo_comm_backend = tmp;
-        }
-        // Temporarily set backend to force nvshmem_malloc path in cudecompMalloc/Free
-        auto tmp = grid_desc->config.halo_comm_backend;
-        grid_desc->config.halo_comm_backend = CUDECOMP_HALO_COMM_NVSHMEM;
-        if (work_nvshmem) {
-          work_nvshmem_guard.release();
-          CHECK_CUDECOMP(cudecompFree(handle, grid_desc, work_nvshmem));
-        }
-        CHECK_CUDECOMP(cudecompMalloc(handle, grid_desc, reinterpret_cast<void**>(&work_nvshmem), work_sz));
-        grid_desc->config.halo_comm_backend = tmp;
-        work_nvshmem_guard = haloWorkspaceGuard(work_nvshmem, {handle, grid_desc, CUDECOMP_HALO_COMM_NVSHMEM});
-
-        if (need_non_nvshmem) {
-          // Check if there is enough memory for separate non-NVSHMEM allocated work buffer
-          const bool allow_nvshmem_workspace_fallback = !handle->cuda_cumem_enable && !handle->nccl_enable_ubr;
-          auto ret = cudaMalloc(&work, work_sz);
-          int any_oom = (ret == cudaErrorMemoryAllocation);
-          CHECK_MPI(MPI_Allreduce(MPI_IN_PLACE, &any_oom, 1, MPI_INT, MPI_LOR, handle->mpi_comm));
-          if (any_oom) {
-            if (ret == cudaSuccess) {
-              CHECK_CUDA(cudaFree(work));
-              work = nullptr;
-            } else if (ret == cudaErrorMemoryAllocation) {
-              cudaGetLastError(); // Reset CUDA error state
-            } else {
-              CHECK_CUDA(ret);
-            }
-            if (!allow_nvshmem_workspace_fallback) {
-              THROW_CUDA_ERROR(
-                  "Cannot allocate separate non-NVSHMEM workspace during autotuning while cuMem or NCCL user buffer "
-                  "registration is enabled.");
-            }
-            if (handle->rank == 0) {
-              printf("CUDECOMP:WARN: Cannot allocate separate workspace for non-NVSHMEM backends during "
-                     "autotuning. Using NVSHMEM allocated workspace for all backends, which may cause issues "
-                     "for some MPI implementations. See documentation for more details and suggested workarounds.\n");
-            }
-            work = work_nvshmem;
-          } else {
-            CHECK_CUDA(ret);
-            CHECK_CUDA(cudaFree(work));
-            auto backend = (need_nccl) ? CUDECOMP_HALO_COMM_NCCL : CUDECOMP_HALO_COMM_MPI;
-            tmp = grid_desc->config.halo_comm_backend;
-            grid_desc->config.halo_comm_backend = backend;
-            CHECK_CUDECOMP(cudecompMalloc(handle, grid_desc, reinterpret_cast<void**>(&work), work_sz));
-            grid_desc->config.halo_comm_backend = tmp;
-            work_guard = haloWorkspaceGuard(work, {handle, grid_desc, backend});
-          }
-        }
-#endif
-      } else {
-        auto backend = (need_nccl) ? CUDECOMP_HALO_COMM_NCCL : CUDECOMP_HALO_COMM_MPI;
-        auto tmp = grid_desc->config.halo_comm_backend;
-        grid_desc->config.halo_comm_backend = backend;
-        if (work) {
-          work_guard.release();
-          CHECK_CUDECOMP(cudecompFree(handle, grid_desc, work));
-        }
-        CHECK_CUDECOMP(cudecompMalloc(handle, grid_desc, reinterpret_cast<void**>(&work), work_sz));
-        grid_desc->config.halo_comm_backend = tmp;
-        work_guard = haloWorkspaceGuard(work, {handle, grid_desc, backend});
-      }
-    }
 
     // Create test row and column communicators
     createCommInfo(handle, grid_desc, need_nvshmem);
